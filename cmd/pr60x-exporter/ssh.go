@@ -425,7 +425,7 @@ func (p *sshPoller) parseThermal(s string) {
 		if seen[zone] > 1 {
 			label = fmt.Sprintf("%s_%d", zone, seen[zone])
 		}
-		p.m.thermalC.WithLabelValues(label).Set(milli / 1000)
+		p.m.thermalC.WithLabelValues(label).Set(thermalCelsius(milli))
 	}
 }
 
@@ -682,4 +682,16 @@ func loadSSHConfig(interval, timeout time.Duration) (*sshConfig, error) {
 		cfg.hostKey = pk
 	}
 	return cfg, nil
+}
+
+// thermalCelsius converts a /sys/class/thermal temp reading to degrees C.
+// The kernel ABI says millidegrees, but the IPQ tsens zones on this hardware
+// report whole degrees ("44", not "44000"): dividing those by 1000 published
+// 0.044 C for a 44 C die (found 2026-12-19). No real die reading is >= 1000 C
+// or < 1 C here, so anything >= 1000 is millidegrees and the rest is degrees.
+func thermalCelsius(v float64) float64 {
+	if v >= 1000 || v <= -1000 {
+		return v / 1000
+	}
+	return v
 }

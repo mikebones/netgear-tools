@@ -33,6 +33,7 @@ Inter-|   Receive                                                |  Transmit
 @@THERMAL
 cpu-thermal 58200
 nss-thermal 61000
+tsens_tz_sensor3 44
 @@LSMOD
 Module                  Size  Used by
 qca_nss_drv           500000  10
@@ -142,6 +143,10 @@ func TestParseSSH(t *testing.T) {
 	// --- thermal: millidegrees -> C ---
 	if v, ok := val(mfs["pr60x_thermal_temperature_celsius"], map[string]string{"zone": "cpu-thermal"}); !ok || v != 58.2 {
 		t.Errorf("cpu-thermal = %v, %v; want 58.2", v, ok)
+	}
+	// IPQ tsens zones report whole degrees, not millidegrees.
+	if v, ok := val(mfs["pr60x_thermal_temperature_celsius"], map[string]string{"zone": "tsens_tz_sensor3"}); !ok || v != 44 {
+		t.Errorf("tsens_tz_sensor3 = %v, %v; want 44", v, ok)
 	}
 
 	// --- lsmod: drv loaded, ecm absent -> 0 (still emitted) ---
