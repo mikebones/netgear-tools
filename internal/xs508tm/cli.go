@@ -75,6 +75,10 @@ type CLI struct {
 	sess   *ssh.Session
 	stdin  interface{ Write([]byte) (int, error) }
 	out    *shellBuffer
+
+	// owner is the Client whose mutex this session holds; Close releases it.
+	owner *Client
+	once  sync.Once
 }
 
 func (c *Client) sshHost() (string, error) {
@@ -90,7 +94,25 @@ func (c *Client) sshHost() (string, error) {
 }
 
 // DialCLI opens an SSH shell and puts it in enable mode with paging off.
-func (c *Client) DialCLI() (*CLI, error) {
+//
+// The session holds the client's mutex from dial to Close, the same lock every
+// REST call takes. The switch has a tiny session table and parallel management
+// sessions get refused or wedged, and Terraform runs resources in parallel -
+// until 2026-12-25 the CLI path took no lock at all, so concurrent port-MTU
+// reads raced each other and one came back empty (read as the 1500 default:
+// a phantom diff). Callers must Close, and must not make REST calls on the
+// same Client while holding a CLI session (that would self-deadlock).
+func (c *Client) DialCLI() (cli *CLI, err error) {
+	c.mu.Lock()
+	defer func() {
+		if err != nil {
+			c.lastCall = time.Now()
+			c.mu.Unlock()
+		}
+	}()
+	if since := time.Since(c.lastCall); since < minInterval {
+		time.Sleep(minInterval - since)
+	}
 	addr, err := c.sshHost()
 	if err != nil {
 		return nil, err
@@ -136,7 +158,7 @@ func (c *Client) DialCLI() (*CLI, error) {
 		client.Close()
 		return nil, err
 	}
-	cli := &CLI{client: client, sess: sess, stdin: stdin, out: buf}
+	cli = &CLI{client: client, sess: sess, stdin: stdin, out: buf, owner: c}
 	cli.out.drain(3*time.Second, 30*time.Second) // banner
 	cli.Send("enable", 3*time.Second)
 	cli.Send("terminal length 0", 3*time.Second)
@@ -158,12 +180,18 @@ func (c *CLI) Answer(ch string, idle time.Duration) string {
 }
 
 func (c *CLI) Close() {
-	if c.sess != nil {
-		_ = c.sess.Close()
-	}
-	if c.client != nil {
-		_ = c.client.Close()
-	}
+	c.once.Do(func() {
+		if c.sess != nil {
+			_ = c.sess.Close()
+		}
+		if c.client != nil {
+			_ = c.client.Close()
+		}
+		if c.owner != nil {
+			c.owner.lastCall = time.Now()
+			c.owner.mu.Unlock()
+		}
+	})
 }
 
 var mtuLine = regexp.MustCompile(`(?m)^\s*mtu\s+(\d+)\s*$`)
@@ -197,11 +225,23 @@ func (c *Client) GetPortMTU(port int) (int, error) {
 	if err := cliRejected(out); err != nil {
 		return 0, err
 	}
+	return parsePortMTU(port, out)
+}
+
+// parsePortMTU reads `show running-config interface 0/<port>`. No mtu line is
+// the default (the switch omits settings at their shipped value) - but ONLY if
+// the reply really is that interface's config block. An empty or truncated
+// reply (a refused or wedged session) must be an error, not "1500": read as
+// the default it plans a change that is not there, or hides one that is.
+func parsePortMTU(port int, out string) (int, error) {
+	hdr := regexp.MustCompile(fmt.Sprintf(`(?m)^\s*interface\s+(?:xg%d|0/%d)\s*$`, port, port))
+	if !hdr.MatchString(out) {
+		return 0, fmt.Errorf("unrecognised reply to show running-config interface 0/%d (empty or truncated session?): %q",
+			port, strings.TrimSpace(lastLines(out, 3)))
+	}
 	if m := mtuLine.FindStringSubmatch(out); m != nil {
 		return strconv.Atoi(m[1])
 	}
-	// No mtu line at all is the default, not a parse failure: the switch omits
-	// settings that match the shipped value.
 	return DefaultPortMTU, nil
 }
 

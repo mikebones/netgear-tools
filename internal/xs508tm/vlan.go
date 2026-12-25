@@ -69,6 +69,13 @@ func (c *Client) GetVLAN(id int) (*VLAN, error) {
 	out := cli.Send(fmt.Sprintf("show vlan %d", id), 4*time.Second)
 	v, ok := parseShowVLAN(id, out)
 	if !ok {
+		// Absent only when the switch SAYS so. An empty or truncated reply
+		// parses as "no name, no ports" too, and reading that as absent would
+		// plan a create of a VLAN that exists.
+		if !vlanMissing.MatchString(out) {
+			return nil, fmt.Errorf("unrecognised reply to show vlan %d (empty or truncated session?): %q",
+				id, strings.TrimSpace(lastLines(out, 3)))
+		}
 		return nil, nil
 	}
 	return &v, nil
